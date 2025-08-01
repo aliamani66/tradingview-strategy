@@ -1,0 +1,301 @@
+//@version=6
+strategy("ali-trend", overlay=true,calc_on_order_fills=true, calc_on_every_tick=true, process_orders_on_close = false)
+
+// =====================================
+// 📦 SECTION 1: INPUTS
+// =====================================
+// Logic inputs
+lb = input.int(5, title="Left Bars", minval=1)
+rb = input.int(4, title="Right Bars", minval=1)
+showpivot = input.bool(true, title="Show Pivot Points")
+showoldlines = input.bool(true, title="Show All Old Trend Lines")
+
+
+// ATR filter
+atrLength = input.int(6, title="ATR Length")
+atrMultiplier = input.float(1.0, title="ATR Multiplier")
+atrSmoothing = input.string("RMA", title="ATR Smoothing", options=["RMA", "SMA", "EMA", "WMA"])
+
+// trailing stop
+trailing_stop_group = "Trailing Stop "
+useTrailingStop = input.bool(true, title="✅ Enable Trailing Stop", group=trailing_stop_group)
+baseMethod = input.string("high", options=["high", "close", "highestSinceEntry"], title="Trailing Base",group=trailing_stop_group)
+entrySource = input.string(title="Entry Price Source", defval="avg_price", options=["avg_price", "entry_price(0)"], group=trailing_stop_group)
+trailTriggerSource = input.string("close", title="Trigger Source for Trailing", options=["close", "high", "hl2"])
+
+baseValue = switch trailTriggerSource
+    "high" => high
+    "hl2" => (high + low) / 2
+    => close
+
+atrTrailActivate = input.float(0.25, title="ATR for Trailing Activation", group = trailing_stop_group)  // مثلاً وقتی به 1 × ATR رسید فعال شه
+atrTrailOffset = input.float(0.1, title="ATR Offset for Trailing Stop", group = trailing_stop_group)   // استاپ چقدر عقب‌تر باشه
+
+// =====================================
+// 🥒 SECTION 3: PIVOT CALCULATIONS
+// =====================================
+
+riskPercent = input.float(1.0, title="Risk %", minval=0.1)
+capital = strategy.equity
+riskAmount = capital * (riskPercent / 100)
+
+
+var float top = na
+var float bot = na
+
+var int entryBarIndex = na
+var bool scheduleExit = false
+var float entryPrice = na
+var bool trailActive = false
+var float trailStop = na
+
+var line[] upLines = array.new_line()
+var line[] downLines = array.new_line()
+
+var line[] activeUpLines = array.new_line()
+var line[] activeDownLines = array.new_line()
+
+// === STRATEGY ENTRY CONDITIONS ===
+atrRaw = ta.atr(atrLength)
+atr = switch atrSmoothing
+    "SMA" => ta.sma(atrRaw, atrLength)
+    "EMA" => ta.ema(atrRaw, atrLength)
+    "WMA" => ta.wma(atrRaw, atrLength)
+    => atrRaw  // default is RMA
+
+entry = close
+stopLoss = strategy.position_size > 0 ? entry - atr * 2 : entry + atr * 2
+// stopLoss = entry - atr * 1.5
+stopDistance = strategy.position_size > 0 ? entry - stopLoss : stopLoss - entry
+positionSize = stopDistance != 0 ? riskAmount / stopDistance : 0
+
+
+// نمایش پیووت ها
+mb = lb + rb + 1
+
+high_condition = ta.highestbars(high, mb) == -rb
+low_condition = ta.lowestbars(low, mb) == -rb
+
+top := na(high[mb]) ? na : (high_condition ? high[rb] : na)  // Pivot High
+bot := na(low[mb]) ? na : (low_condition ? low[rb] : na)  // Pivot Low
+
+plotshape(not na(top) and showpivot, text="H", style=shape.labeldown, color=color.new(color.white, 100), textcolor=color.rgb(136, 63, 63), location=location.abovebar, offset=-rb)
+plotshape(not na(bot) and showpivot, text="L", style=shape.labelup, color=color.new(color.white, 100), textcolor=color.lime, location=location.belowbar, offset=-rb)
+
+// === STRATEGY ENTRY CONDITIONS ===
+
+var float lbot = na
+lbot := ta.valuewhen(not na(bot), bot, 1)
+upbreak = not na(lbot) and not na(bot) and close > bot and low[rb] > lbot
+
+var float ltop = na
+ltop := ta.valuewhen(not na(top), top, 1)
+downbreak = not na(ltop) and not na(top) and close < top and high[rb] < ltop 
+
+
+
+// =====================================
+// ➕ Trend Line Drawing (Fixed Classic Logic)
+var int bst = 0
+bst := not na(top) ? 1 : nz(bst[1]) + 1
+var float t_angle = 0.0
+t_angle := na(t_angle[1]) ? 0.0 : t_angle[1]
+
+var line tline = na
+if not na(ltop) and not na(top)
+    if ltop > top
+        r = (bar_index * 73) % 256
+        g = (bar_index * 97) % 256
+        b = (bar_index * 51) % 256
+        randColor = color.rgb(r, g, b)
+        tline := line.new(bar_index - bst[1] - rb, high[bst[1] + rb], bar_index - rb, high[rb], color=randColor, style=line.style_dashed,extend=extend.right)
+        t_angle := (high[bst[1] + rb] - high[rb]) / bst[1]
+        array.push(downLines, tline)
+        array.push(activeDownLines, tline)
+
+        
+        if not showoldlines and array.size(downLines) > 2
+            line.delete(array.shift(downLines))
+    if ltop <= top
+        t_angle := 0.0
+
+
+lbot := ta.valuewhen(not na(bot), bot, 1)
+var int bsb = 0
+bsb := not na(bot) ? 1 : nz(bsb[1]) + 1
+var float b_angle = 0.0
+b_angle := na(b_angle[1]) ? 0.0 : b_angle[1]
+
+var line bline = na
+if not na(lbot) and not na(bot)
+    if lbot < bot
+        r = (bar_index * 73) % 256
+        g = (bar_index * 97) % 256
+        b = (bar_index * 51) % 256
+        randColor = color.rgb(r, g, b)
+        bline := line.new(bar_index - bsb[1] - rb, low[bsb[1] + rb], bar_index - rb, low[rb], color=randColor, style=line.style_dashed,extend=extend.right)
+        b_angle := (low[bsb[1] + rb] - low[rb]) / bsb[1]
+        array.push(upLines, bline)
+        array.push(activeUpLines, bline)
+
+        
+        if not showoldlines and array.size(upLines) > 2
+            line.delete(array.shift(upLines))
+    if lbot >= bot
+        b_angle := 0.0
+
+// ===============================
+// 🔍 Breakout of Trendlines
+// ===============================
+var bool positionJustClosed = false
+
+positionJustClosed := strategy.opentrades == 0 and strategy.opentrades[1] != 0 
+
+// بررسی شکست ترندلاین‌های صعودی
+if array.size(activeUpLines) > 0 and strategy.opentrades == 0 and not positionJustClosed
+    for i = 0 to array.size(activeUpLines) - 1
+        l = array.get(activeUpLines, i)
+        price = line.get_price(l, bar_index)
+        if not na(price)
+            isBroken = close < price and close[1] >= price
+            if isBroken
+                
+                strategy.entry("SELL", strategy.short, qty = positionSize)
+                entryBarIndex := bar_index
+                scheduleExit := true
+                entryPrice := strategy.opentrades.entry_price(0)
+                array.remove(activeUpLines, i)
+                break
+
+// بررسی شکست ترندلاین‌های نزولی
+if array.size(activeDownLines) > 0 and strategy.opentrades == 0 and not positionJustClosed
+    for i = 0 to array.size(activeDownLines) - 1
+        l = array.get(activeDownLines, i)
+        price = line.get_price(l, bar_index)
+        if not na(price)
+            isBroken = close > price and close[1] <= price
+            if isBroken
+                
+                strategy.entry("BUY", strategy.long, qty = positionSize)
+                entryBarIndex := bar_index
+                scheduleExit := true
+                entryPrice := strategy.opentrades.entry_price(0)
+                array.remove(activeDownLines, i)
+                break
+
+
+// ===== 🟡 Trailing Stop Drawing Optimized =====
+var float trailStart = na
+var line trailLine = na 
+var line triggerLine = na
+var bool linePlotted = false
+var bool trailStartInitialized = false
+var int trailStartBar = na 
+
+var float takeProfit = na
+var int setExitCandelNo = na
+
+var line[] trailLines = array.new_line()  // همه خطوط تریلینگ اینجا ذخیره میشن
+
+
+
+if strategy.opentrades == 0
+    entryPrice := na
+    trailStop := na
+    trailActive := false
+    trailStart := na
+    trailStartInitialized := false
+    trailStartBar := na
+    entryBarIndex := na
+    scheduleExit := false
+    takeProfit := na
+    linePlotted := false
+    setExitCandelNo := na
+
+if strategy.opentrades > 0 and na(entryPrice) and na(entryBarIndex)
+    entryPrice := strategy.opentrades.entry_price(0)
+    entryBarIndex := bar_index
+
+trailActivation = atr * atrTrailActivate
+trailOffset = atr * atrTrailOffset
+
+
+
+
+
+// === Delay mechanism: flag to trigger exit next candle
+
+    
+
+
+
+
+
+setExitCandelNo := entryBarIndex + 1
+
+// if bar_index == setExitCandelNo 
+//     label.new(bar_index, high, "🎯 We're at entry+1" + str.tostring(setExitCandelNo) + " \n entry index="+ str.tostring(entryBarIndex) + "\n bar index="+ str.tostring(bar_index), color=color.red)
+
+
+
+if strategy.opentrades != 0 and not na(entryPrice) and ta.change(bar_index) != 0
+    // label.new(bar_index, high, " entry+1" + str.tostring(setExitCandelNo) + " \n entry index="+ str.tostring(entryBarIndex) + "\n bar index="+ str.tostring(bar_index), color=color.rgb(82, 177, 255))
+    trailPoints = math.round(trailOffset / syminfo.mintick)
+
+    
+    trailStart := strategy.position_size > 0 ? entryPrice + trailActivation : entryPrice - trailActivation
+    label.new(bar_index, high, "trail start0000-----: " + str.tostring(trailStart) + "\n points=" + str.tostring(trailPoints), color=color.orange, style=label.style_label_down)
+    strategy.exit("TS Exit", from_entry = strategy.position_size > 0 ? "BUY" : "SELL",  trail_offset = trailOffset, trail_price = trailStart, stop = stopLoss,comment_profit = "TP", comment_loss = "SL", comment_trailing = "TRAIL")
+
+    // trailStop := strategy.position_size > 0 ? trailStart - trail_points_value : trailStart + trail_points_value
+    // label.new(x=bar_index, y=high, text="entryPrice: " + str.tostring(entryPrice) ,style=label.style_label_down, color=color.orange, textcolor=color.white)
+    // رسم خطوط
+    // line tpLine = line.new(bar_index, trailStop, bar_index + 5, trailStop, color=color.rgb(202, 219, 214), width=2)
+
+
+    // float calculatedTrailStart = strategy.position_size > 0 ? entryPrice + trail_offset : entryPrice - trail_offset
+    // float calculatedTrailStop = strategy.position_size > 0 ? calculatedTrailStart - trail_points : calculatedTrailStart + trail_points
+
+    // خط سبز برای trailStart (بر پایه offset)
+    // line ctstartline = line.new(bar_index, calculatedTrailStart,bar_index + 5, calculatedTrailStart,color=color.new(#5aa3c5, 0),style=line.style_dashed,width=2)
+
+    // خط قرمز برای trailStop (بر پایه points)
+    // line ctstopline = line.new(bar_index, calculatedTrailStop,bar_index + 5, calculatedTrailStop,color=color.new(color.red, 0),style=line.style_dotted,width=2)
+
+
+    // array.push(trailLines, tpLine)
+    // array.push(trailLines, ctstartline)
+    // array.push(trailLines, ctstopline)
+
+    // strategy.exit
+    // trail_offset := math.abs(trailStart - entryPrice)
+    // trail_points := math.abs(trailStart - trailStop)
+    
+    //strategy.exit("SS Exit", from_entry = strategy.position_size > 0 ? "BUY" : "SELL", stop=stopLoss)
+
+    //strategy.exit("TS Exit", from_entry = strategy.position_size > 0 ? "BUY" : "SELL",trail_offset = trail_offset, trail_points = trail_points)
+    // label.new(x=bar_index, y=high, text="scheduleExit: " + str.tostring(scheduleExit) + "\ntrailingDrawn: " + str.tostring(trailingDrawn), style=label.style_label_down, color=color.orange, textcolor=color.white)
+    // label.new(bar_index, high, text="trailStart: " + str.tostring(trailStart) + "\ntrailOffset: " + str.tostring(trailOffset))
+    
+// بعد از باز شدن واقعی پوزیشن
+if strategy.opentrades > 0 and not scheduleExit
+    scheduleExit := true
+
+// label.new(bar_index, high, "scheduleExit " + str.tostring(scheduleExit)  , color=color.fuchsia)
+
+
+if (scheduleExit and bar_index == entryBarIndex)
+    trailStart := strategy.position_size > 0 ? entryPrice + trailActivation : entryPrice - trailActivation
+    line tsLine = line.new(bar_index, trailStart, bar_index + 5, trailStart, color=color.green, width=2)
+    array.push(trailLines, tsLine)
+    
+    // خط offset پایین‌تر از trailStart
+    offsetLine = strategy.position_size > 0 ? trailStart - trailOffset : trailStart + trailOffset
+    line tsOffsetline = line.new(bar_index, offsetLine, bar_index + 5, offsetLine, color=color.red, style=line.style_dashed, width=2)
+    array.push(trailLines, tsOffsetline)
+
+    line stopLossline = line.new(bar_index, stopLoss,bar_index + 5, stopLoss ,color=color.new(color.blue, 0),style=line.style_dotted,width=2)
+    array.push(trailLines, stopLossline)
+    scheduleExit := false
+
+//// تریل افست رو باید 1 بذاری
